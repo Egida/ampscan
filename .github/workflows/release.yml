@@ -29,16 +29,6 @@ jobs:
             binary_name: ampscan
             asset_ext: tar.gz
             use_cross: true
-          # macOS ARM64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            binary_name: ampscan
-            asset_ext: tar.gz
-          # macOS x86_64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            binary_name: ampscan
-            asset_ext: tar.gz
 
     steps:
       - name: Checkout repository
@@ -75,6 +65,40 @@ jobs:
         with:
           files: |
             ampscan-${{ github.ref_name }}-*.tar.gz
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-macos:
+    name: Build and Release for macOS (arm64 + x86_64)
+    runs-on: macos-latest
+    permissions:
+      contents: write # Permissão necessária para publicar na aba de Releases
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (macOS targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build release binaries (macOS arm64 & x86_64)
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Package binaries (macOS)
+        run: |
+          tar -C target/aarch64-apple-darwin/release -czf "ampscan-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz" ampscan
+          tar -C target/x86_64-apple-darwin/release -czf "ampscan-${{ github.ref_name }}-x86_64-apple-darwin.tar.gz" ampscan
+
+      - name: Publish macOS Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ampscan-${{ github.ref_name }}-*-apple-darwin.tar.gz
           draft: false
           prerelease: false
         env:
