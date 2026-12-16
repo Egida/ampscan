@@ -132,13 +132,6 @@ impl ScanReport {
         self.unique_sorted_ips_for(|s| *s == PortStatus::OpenProtected)
     }
 
-    /// Get unique IPs that have at least one detected (vulnerable, protected, or open without PHP) port.
-    pub fn detected_ips(&self) -> Vec<IpAddr> {
-        self.unique_sorted_ips_for(|s| {
-            *s == PortStatus::Open || *s == PortStatus::OpenProtected || *s == PortStatus::OpenNoPhp
-        })
-    }
-
     /// Count of vulnerable results grouped by service name.
     pub fn vulnerable_by_service(&self) -> Vec<(String, usize)> {
         let mut map = std::collections::HashMap::new();

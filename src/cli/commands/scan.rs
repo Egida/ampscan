@@ -11,7 +11,7 @@ use ipnet::IpNet;
 use std::net::IpAddr;
 use std::time::Duration;
 
-pub async fn cmd_scan(cli: &Cli, cmd: &ScanCommands) -> Result<()> {
+pub fn cmd_scan(cli: &Cli, cmd: &ScanCommands) -> Result<()> {
     match cmd {
         ScanCommands::Run {
             concurrency,
@@ -136,7 +136,11 @@ pub async fn cmd_scan(cli: &Cli, cmd: &ScanCommands) -> Result<()> {
                 http_host: http_host.clone(),
             };
 
-            let report = scanner::run_scan(ports, prefixes, &config).await?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("Failed to initialize Tokio runtime")?;
+            let report = rt.block_on(scanner::run_scan(ports, prefixes, &config))?;
 
             // Print terminal summary of detected results (vulnerable + protected)
             let detected = report.detected_results();
@@ -276,7 +280,11 @@ pub async fn cmd_scan(cli: &Cli, cmd: &ScanCommands) -> Result<()> {
                 http_host: http_host.clone(),
             };
 
-            let results = scanner::scan_single_ip(ip_addr, ports, &config).await?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("Failed to initialize Tokio runtime")?;
+            let results = rt.block_on(scanner::scan_single_ip(ip_addr, ports, &config))?;
 
             // Display results with colors like the original script
             for r in &results {

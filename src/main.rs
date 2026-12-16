@@ -3,9 +3,10 @@
 //! Parses command-line arguments and dispatches to modular command handlers.
 
 use ampscan::cli::{
-    cmd_init, cmd_port, cmd_prefix, cmd_scan, cmd_user, open_and_auth, Cli, Commands,
+    cmd_init, cmd_port, cmd_prefix, cmd_scan, cmd_user, open_and_auth, open_and_auth_with_key, Cli,
+    Commands,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use colored::Colorize;
 
@@ -44,14 +45,13 @@ fn print_header() {
     );
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     print_header();
     let cli = Cli::parse();
     ampscan::sys_limits::ensure_root_privileges()?;
 
     match &cli.command {
-        Commands::Init => cmd_init(&cli).await,
+        Commands::Init { force } => cmd_init(&cli, *force),
         Commands::Port(cmd) => {
             let db = open_and_auth(&cli)?;
             cmd_port(&db, cmd)
@@ -64,7 +64,7 @@ async fn main() -> Result<()> {
             let db = open_and_auth(&cli)?;
             cmd_user(&db, cmd)
         }
-        Commands::Scan(cmd) => cmd_scan(&cli, cmd).await,
+        Commands::Scan(cmd) => cmd_scan(&cli, cmd),
         Commands::Tui {
             concurrency,
             timeout,
@@ -83,19 +83,36 @@ async fn main() -> Result<()> {
             if let Some(ref h) = http_host {
                 ampscan::scanner::probes::http::validate_http_host(h)?;
             }
-            ampscan::tui::run_tui(
-                db_p.to_string(),
-                *concurrency,
-                *timeout,
-                *retries,
-                *pdf,
-                output.clone(),
-                client_name.clone(),
-                recipient.clone(),
-                *check_php,
-                http_host.clone(),
-            )
-            .await
+
+            // Authenticate admin user and remove AMPSCAN_DB_KEY BEFORE spawning Tokio worker threads.
+            let (initial_conn, db_key) = open_and_auth_with_key(&cli)?;
+            let initial_prefixes = ampscan::db::prefix_repo::get_enabled_prefixes(&initial_conn)?;
+            let initial_ports = ampscan::db::port_repo::get_enabled_ports(&initial_conn)?;
+            drop(initial_conn);
+
+            let tui_config = ampscan::tui::TuiConfig {
+                db_path: db_p.to_string(),
+                concurrency: *concurrency,
+                timeout: *timeout,
+                retries: *retries,
+                pdf_export: *pdf,
+                pdf_output: output.clone(),
+                pdf_client_name: client_name.clone(),
+                pdf_recipient: recipient.clone(),
+                check_php: *check_php,
+                http_host: http_host.clone(),
+            };
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("Failed to initialize Tokio runtime")?;
+            rt.block_on(ampscan::tui::run_tui(
+                tui_config,
+                db_key,
+                initial_prefixes,
+                initial_ports,
+            ))
         }
     }
 }

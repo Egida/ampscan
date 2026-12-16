@@ -34,12 +34,26 @@ impl Tab {
     }
 }
 
+pub struct TuiConfig {
+    pub db_path: String,
+    pub concurrency: usize,
+    pub timeout: u64,
+    pub retries: usize,
+    pub pdf_export: bool,
+    pub pdf_output: String,
+    pub pdf_client_name: Option<String>,
+    pub pdf_recipient: Option<String>,
+    pub check_php: bool,
+    pub http_host: Option<String>,
+}
+
 pub enum TuiEvent {
     ScanStarted(usize),
     ProbeCompleted(ProbeResult),
     HostsAlive(Vec<std::net::IpAddr>),
     ScanFinished,
     ScanError(String),
+    PdfFinished(Result<String, String>),
 }
 
 #[derive(Default)]
@@ -70,6 +84,7 @@ pub struct App {
     // Scan Data & Logs
     pub stats: ScanStats,
     pub logs: Vec<ProbeResult>,
+    pub logs_by_ip: std::collections::HashMap<std::net::IpAddr, Vec<usize>>,
     pub filtered_log_indices: Vec<usize>,
     pub port_stats: std::collections::HashMap<(u16, String), (usize, usize)>,
     pub selected_log_index: usize,
@@ -80,8 +95,6 @@ pub struct App {
     pub prefixes: Vec<Prefix>,
     pub ports: Vec<Port>,
     pub last_scanned_prefixes: Vec<String>,
-    pub selected_prefix_index: usize,
-    pub selected_port_index: usize,
 
     // Form inputs
     pub db_path: String,
@@ -104,26 +117,14 @@ pub struct App {
 }
 
 impl App {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        db_path: String,
-        db_key: zeroize::Zeroizing<String>,
-        concurrency: usize,
-        timeout: u64,
-        retries: usize,
-        pdf_export: bool,
-        pdf_output: String,
-        pdf_client_name: Option<String>,
-        pdf_recipient: Option<String>,
-        check_php: bool,
-        http_host: Option<String>,
-    ) -> Self {
+    pub fn new(config: TuiConfig, db_key: zeroize::Zeroizing<String>) -> Self {
         Self {
             active_tab: Tab::Dashboard,
             should_quit: false,
             is_scanning: false,
             stats: ScanStats::default(),
             logs: Vec::new(),
+            logs_by_ip: std::collections::HashMap::new(),
             filtered_log_indices: Vec::new(),
             port_stats: std::collections::HashMap::new(),
             selected_log_index: 0,
@@ -132,21 +133,19 @@ impl App {
             prefixes: Vec::new(),
             ports: Vec::new(),
             last_scanned_prefixes: Vec::new(),
-            selected_prefix_index: 0,
-            selected_port_index: 0,
-            db_path,
+            db_path: config.db_path,
             db_key,
             single_ip_input: String::new(),
-            concurrency_input: concurrency.to_string(),
-            timeout_input: timeout.to_string(),
-            retries_input: retries.to_string(),
+            concurrency_input: config.concurrency.to_string(),
+            timeout_input: config.timeout.to_string(),
+            retries_input: config.retries.to_string(),
             focused_field: 0,
-            pdf_export,
-            pdf_output,
-            pdf_client_name,
-            pdf_recipient,
-            check_php,
-            http_host,
+            pdf_export: config.pdf_export,
+            pdf_output: config.pdf_output,
+            pdf_client_name: config.pdf_client_name,
+            pdf_recipient: config.pdf_recipient,
+            check_php: config.check_php,
+            http_host: config.http_host,
             status_message: None,
         }
     }
@@ -175,6 +174,7 @@ impl App {
 
     pub fn clear_scan_data(&mut self) {
         self.logs.clear();
+        self.logs_by_ip.clear();
         self.filtered_log_indices.clear();
         self.port_stats.clear();
         self.selected_log_index = 0;
@@ -221,7 +221,9 @@ impl App {
         self.stats.completed_probes += 1;
 
         let new_idx = self.logs.len();
+        let ip = result.ip;
         self.logs.push(result);
+        self.logs_by_ip.entry(ip).or_default().push(new_idx);
 
         if is_finding {
             self.filtered_log_indices.push(new_idx);
@@ -285,10 +287,19 @@ impl App {
         crate::scanner::apply_alive_ip_closure(&mut self.logs);
     }
 
-    /// Mark hosts confirmed alive via out-of-band checks (e.g. ICMP Echo) so `Inconclusive` becomes `Closed`.
+    /// Mark hosts confirmed alive via out-of-band checks (e.g. ICMP Echo) so `Inconclusive` becomes `Closed` in O(P).
     pub fn mark_hosts_alive(&mut self, ips: &[std::net::IpAddr]) {
-        let extra: std::collections::HashSet<std::net::IpAddr> = ips.iter().copied().collect();
-        crate::scanner::apply_alive_ip_closure_with_extra(&mut self.logs, &extra);
+        for ip in ips {
+            if let Some(indices) = self.logs_by_ip.get(ip) {
+                for &idx in indices {
+                    if let Some(entry) = self.logs.get_mut(idx) {
+                        if entry.status == crate::scanner::result::PortStatus::Inconclusive {
+                            entry.status = crate::scanner::result::PortStatus::Closed;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -297,21 +308,27 @@ mod tests {
     use super::*;
     use crate::db::models::Port;
 
+    fn make_test_app() -> App {
+        App::new(
+            TuiConfig {
+                db_path: "test.db".to_string(),
+                concurrency: 256,
+                timeout: 3,
+                retries: 2,
+                pdf_export: false,
+                pdf_output: "report.pdf".to_string(),
+                pdf_client_name: None,
+                pdf_recipient: None,
+                check_php: false,
+                http_host: None,
+            },
+            zeroize::Zeroizing::new("test_key".to_string()),
+        )
+    }
+
     #[test]
     fn test_toggle_check_php_updates_port_database_dynamically() {
-        let mut app = App::new(
-            "test.db".to_string(),
-            zeroize::Zeroizing::new("test_key".to_string()),
-            256,
-            3,
-            2,
-            false,
-            "report.pdf".to_string(),
-            None,
-            None,
-            false,
-            None,
-        );
+        let mut app = make_test_app();
 
         // Populate with baseline amplification ports
         app.ports = vec![
@@ -373,19 +390,7 @@ mod tests {
 
     #[test]
     fn test_findings_viewport_free_scrolling_and_page_nav() {
-        let mut app = App::new(
-            "test.db".to_string(),
-            zeroize::Zeroizing::new("test_key".to_string()),
-            256,
-            3,
-            2,
-            false,
-            "report.pdf".to_string(),
-            None,
-            None,
-            false,
-            None,
-        );
+        let mut app = make_test_app();
 
         // Simulate 100 findings
         app.filtered_log_indices = (0..100).collect();
@@ -447,19 +452,7 @@ mod tests {
         use chrono::Utc;
         use std::net::IpAddr;
 
-        let mut app = App::new(
-            "test.db".to_string(),
-            zeroize::Zeroizing::new("test_key".to_string()),
-            256,
-            3,
-            2,
-            false,
-            "report.pdf".to_string(),
-            None,
-            None,
-            false,
-            None,
-        );
+        let mut app = make_test_app();
 
         let ip_alive: IpAddr = "192.0.2.10".parse().unwrap();
         let ip_dead: IpAddr = "192.0.2.20".parse().unwrap();
@@ -502,5 +495,41 @@ mod tests {
         assert_eq!(app.logs[2].status, PortStatus::Inconclusive);
         assert_eq!(app.port_stats.get(&(53, "udp".to_string())), Some(&(1, 0)));
         assert_eq!(app.port_stats.get(&(53, "tcp".to_string())), None);
+    }
+
+    #[test]
+    fn test_mark_hosts_alive_updates_only_target_ip_in_o_p() {
+        use crate::scanner::result::PortStatus;
+        use chrono::Utc;
+        use std::net::IpAddr;
+
+        let mut app = make_test_app();
+        let ip_alive: IpAddr = "192.0.2.10".parse().unwrap();
+        let ip_silent: IpAddr = "192.0.2.20".parse().unwrap();
+
+        app.add_probe_result(ProbeResult {
+            ip: ip_alive,
+            port: 53,
+            protocol: "udp".to_string(),
+            service_name: "DNS".to_string(),
+            description: "DNS".to_string(),
+            status: PortStatus::Inconclusive,
+            response_time_ms: None,
+            timestamp: Utc::now(),
+        });
+        app.add_probe_result(ProbeResult {
+            ip: ip_silent,
+            port: 53,
+            protocol: "udp".to_string(),
+            service_name: "DNS".to_string(),
+            description: "DNS".to_string(),
+            status: PortStatus::Inconclusive,
+            response_time_ms: None,
+            timestamp: Utc::now(),
+        });
+
+        app.mark_hosts_alive(&[ip_alive]);
+        assert_eq!(app.logs[0].status, PortStatus::Closed);
+        assert_eq!(app.logs[1].status, PortStatus::Inconclusive);
     }
 }

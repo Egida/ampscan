@@ -171,8 +171,13 @@ pub async fn run_scan_with_channel(
     // instead of heap-allocating clones of all String fields in Port.
     let ports: Vec<Arc<Port>> = ports.into_iter().map(Arc::new).collect();
 
-    let semaphore = Arc::new(Semaphore::new(config.concurrency));
-    let timeout = config.timeout;
+    let concurrency = config.concurrency.max(1);
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+    let timeout = if config.timeout.is_zero() {
+        Duration::from_secs(1)
+    } else {
+        config.timeout
+    };
     let retries = config.retries;
 
     let mut join_set = tokio::task::JoinSet::<ProbeResult>::new();
@@ -237,7 +242,9 @@ pub async fn run_scan_with_channel(
                         draw_progress(done, total_probes, tx.is_some());
                     }
                     Some(Err(e)) if !e.is_cancelled() => {
-                        eprintln!("\nTask error: {}", e);
+                        if tx.is_none() {
+                            eprintln!("\nTask error: {}", e);
+                        }
                     }
                     _ => break, // No more completed tasks right now
                 }
@@ -303,7 +310,7 @@ pub async fn run_scan_with_channel(
                 done += 1;
                 draw_progress(done, total_probes, tx.is_some());
             }
-            Err(e) if !e.is_cancelled() => {
+            Err(e) if !e.is_cancelled() && tx.is_none() => {
                 eprintln!("\nTask error: {}", e);
             }
             _ => {}
@@ -322,15 +329,19 @@ pub async fn run_scan_with_channel(
             }
         }
     }
-    eprintln!(); // Newline after progress bar
+    if tx.is_none() {
+        eprintln!(); // Newline after progress bar
+    }
 
     if fd_exhaustion_detected {
-        eprintln!(
-            "\n\n❌ {} Scan aborted due to resource exhaustion (Too many open files)!",
-            "CRITICAL".red().bold()
-        );
-        eprintln!("   Error details: {}", fd_error_msg.yellow());
-        eprintln!("   Please reduce '--concurrency' or increase 'ulimit -n' and try again.\n");
+        if tx.is_none() {
+            eprintln!(
+                "\n\n❌ {} Scan aborted due to resource exhaustion (Too many open files)!",
+                "CRITICAL".red().bold()
+            );
+            eprintln!("   Error details: {}", fd_error_msg.yellow());
+            eprintln!("   Please reduce '--concurrency' or increase 'ulimit -n' and try again.\n");
+        }
         anyhow::bail!("Scan aborted: OS limit reached (Too many open files).");
     }
 
@@ -481,8 +492,12 @@ pub async fn scan_target_with_channel(
     tx: Option<tokio::sync::mpsc::Sender<crate::tui::app::TuiEvent>>,
 ) -> Result<Vec<ProbeResult>> {
     let target = target.trim();
-    let ips: Vec<IpAddr> = if let Ok(ip) = IpAddr::from_str(target) {
-        vec![ip]
+    let ip_ver: u8 = if let Ok(ip) = IpAddr::from_str(target) {
+        if ip.is_ipv6() {
+            6
+        } else {
+            4
+        }
     } else if let Ok(net) = ipnet::IpNet::from_str(target) {
         match net {
             ipnet::IpNet::V4(net4) => {
@@ -493,11 +508,7 @@ pub async fn scan_target_with_channel(
                         net4.prefix_len()
                     );
                 }
-                let net_u32 = u32::from(net4.network());
-                let bcast_u32 = u32::from(net4.broadcast());
-                (net_u32..=bcast_u32)
-                    .map(|ip_u32| IpAddr::V4(std::net::Ipv4Addr::from(ip_u32)))
-                    .collect()
+                4
             }
             ipnet::IpNet::V6(net6) => {
                 if net6.prefix_len() < 112 {
@@ -507,25 +518,11 @@ pub async fn scan_target_with_channel(
                         net6.prefix_len()
                     );
                 }
-                if net6.prefix_len() == 128 {
-                    vec![IpAddr::V6(net6.addr())]
-                } else {
-                    net6.hosts().map(IpAddr::V6).collect()
-                }
+                6
             }
         }
     } else {
         anyhow::bail!("Invalid target IP or CIDR prefix: {}", target);
-    };
-
-    if ips.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let ip_ver = if ips.first().map(|ip| ip.is_ipv6()).unwrap_or(false) {
-        6
-    } else {
-        4
     };
 
     let dummy_prefix = Prefix {
@@ -698,5 +695,35 @@ mod tests {
             None
         );
         assert!(!ip_state.contains_key(&active_ip));
+    }
+
+    #[tokio::test]
+    async fn test_run_scan_zero_concurrency_does_not_deadlock() {
+        let prefix = Prefix {
+            id: 1,
+            prefix: "127.0.0.1/32".to_string(),
+            description: "Loopback".to_string(),
+            ip_version: 4,
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let config = ScanConfig {
+            concurrency: 0,
+            timeout: Duration::ZERO,
+            retries: 0,
+            check_php: false,
+            http_host: None,
+        };
+        // With ports empty and concurrency=0, semaphore must clamp to >= 1 and never deadlock
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_scan(Vec::new(), vec![prefix], &config),
+        )
+        .await;
+        assert!(res.is_ok(), "run_scan must not deadlock when concurrency=0");
+        let report = res.unwrap().unwrap();
+        assert_eq!(report.total_ips, 1);
+        assert_eq!(report.total_probes, 0);
     }
 }

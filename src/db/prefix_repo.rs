@@ -101,15 +101,14 @@ pub fn toggle_prefix(conn: &DbConn, id: i64, enabled: bool) -> Result<()> {
     Ok(())
 }
 
-/// Update prefix and/or description.
+/// Update prefix and/or description atomically.
 pub fn update_prefix(
     conn: &DbConn,
     id: i64,
     prefix: Option<&str>,
     description: Option<&str>,
 ) -> Result<()> {
-    if let Some(prefix) = prefix {
-        // Validate new prefix
+    let parsed_prefix = if let Some(prefix) = prefix {
         let net: ipnet::IpNet = prefix
             .parse()
             .with_context(|| format!("Invalid CIDR prefix: '{}'", prefix))?;
@@ -128,22 +127,39 @@ pub fn update_prefix(
                 prefix_len
             );
         }
+        Some((prefix, ip_version))
+    } else {
+        None
+    };
 
-        let c = lock_db(conn)?;
-        c.execute(
-            "UPDATE prefixes SET prefix = ?1, ip_version = ?2, updated_at = datetime('now') WHERE id = ?3",
-            rusqlite::params![prefix, ip_version, id],
-        )?;
-    }
     if let Some(desc) = description {
         if desc.chars().count() > 255 {
             anyhow::bail!("Description is too long (maximum 255 characters allowed).");
         }
-        let c = lock_db(conn)?;
-        c.execute(
+    }
+
+    if parsed_prefix.is_none() && description.is_none() {
+        return Ok(());
+    }
+
+    let c = lock_db(conn)?;
+    if let Some((prefix, ip_version)) = parsed_prefix {
+        let rows = c.execute(
+            "UPDATE prefixes SET prefix = ?1, ip_version = ?2, updated_at = datetime('now') WHERE id = ?3",
+            rusqlite::params![prefix, ip_version, id],
+        )?;
+        if rows == 0 {
+            anyhow::bail!("Prefix with id {} not found", id);
+        }
+    }
+    if let Some(desc) = description {
+        let rows = c.execute(
             "UPDATE prefixes SET description = ?1, updated_at = datetime('now') WHERE id = ?2",
             rusqlite::params![desc, id],
         )?;
+        if rows == 0 {
+            anyhow::bail!("Prefix with id {} not found", id);
+        }
     }
     Ok(())
 }

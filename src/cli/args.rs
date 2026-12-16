@@ -43,7 +43,11 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Initialize database and create administrator user
-    Init,
+    Init {
+        /// Overwrite an existing database file if it already exists
+        #[arg(long)]
+        force: bool,
+    },
 
     /// Manage amplification ports
     #[command(subcommand)]

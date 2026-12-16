@@ -71,6 +71,11 @@ fn build_tls_connector() -> TlsConnector {
     TlsConnector::from(Arc::new(config))
 }
 
+fn shared_tls_connector() -> &'static TlsConnector {
+    static CONNECTOR: std::sync::OnceLock<TlsConnector> = std::sync::OnceLock::new();
+    CONNECTOR.get_or_init(build_tls_connector)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PhpAssessment {
     Vulnerable {
@@ -229,6 +234,17 @@ pub fn validate_http_host(host: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Format the HTTP `Host:` header value, wrapping bare IPv6 addresses in `[...]` per RFC 9110.
+pub fn format_host_header(ip: IpAddr, http_host: Option<&str>) -> String {
+    match http_host {
+        Some(h) if !h.trim().is_empty() => h.trim().to_string(),
+        _ => match ip {
+            IpAddr::V6(v6) => format!("[{}]", v6),
+            IpAddr::V4(v4) => v4.to_string(),
+        },
+    }
+}
+
 /// Construct a non-intrusive HTTP HEAD request buffer with the specified Host header
 pub fn build_http_head_request(host: &str) -> String {
     format!(
@@ -267,6 +283,12 @@ async fn read_http_headers<S: AsyncRead + Unpin>(stream: &mut S, read_timeout: D
     })
     .await;
 
+    if let Some(pos) = accumulated.windows(4).position(|w| w == b"\r\n\r\n") {
+        accumulated.truncate(pos + 4);
+    } else if let Some(pos) = accumulated.windows(2).position(|w| w == b"\n\n") {
+        accumulated.truncate(pos + 2);
+    }
+
     String::from_utf8_lossy(&accumulated).to_string()
 }
 
@@ -288,11 +310,7 @@ pub async fn execute_php_probe(
     let stream = match tokio::time::timeout(connect_timeout, TcpStream::connect(dest)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            let is_fd = e
-                .raw_os_error()
-                .map(|c| c == 23 || c == 24)
-                .unwrap_or(false);
-            if is_fd {
+            if super::transport::is_fd_exhaustion(&e) {
                 return (
                     PortStatus::Error(format!("CRITICAL_FD_EXHAUSTION: {}", e)),
                     None,
@@ -320,26 +338,33 @@ pub async fn execute_php_probe(
     let latency_ms = start.elapsed().as_millis() as u64;
 
     // Send non-intrusive HEAD request using custom Host or direct IP
-    let host_header = match http_host {
-        Some(h) if !h.trim().is_empty() => h.trim().to_string(),
-        _ => ip.to_string(),
-    };
+    let host_header = format_host_header(ip, http_host);
     let req = build_http_head_request(&host_header);
 
     let read_timeout = Duration::from_millis(1500);
 
     let raw_response = if !is_tls {
         let mut stream = stream;
-        if let Err(e) = stream.write_all(req.as_bytes()).await {
-            return (
-                PortStatus::OpenNoPhp,
-                Some(latency_ms),
-                format!("HTTP open, write error: {}", e),
-            );
+        match tokio::time::timeout(read_timeout, stream.write_all(req.as_bytes())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return (
+                    PortStatus::OpenNoPhp,
+                    Some(latency_ms),
+                    format!("HTTP open, write error: {}", e),
+                );
+            }
+            Err(_) => {
+                return (
+                    PortStatus::OpenNoPhp,
+                    Some(latency_ms),
+                    "HTTP open, write timeout".to_string(),
+                );
+            }
         }
         read_http_headers(&mut stream, read_timeout).await
     } else {
-        let connector = build_tls_connector();
+        let connector = shared_tls_connector();
         let server_name = match http_host {
             Some(h) if !h.trim().is_empty() => {
                 let host_only = h.split(':').next().unwrap_or(h).trim();
@@ -368,12 +393,23 @@ pub async fn execute_php_probe(
 
         match tokio::time::timeout(read_timeout, connector.connect(server_name, stream)).await {
             Ok(Ok(mut tls_stream)) => {
-                if let Err(e) = tls_stream.write_all(req.as_bytes()).await {
-                    return (
-                        PortStatus::OpenNoPhp,
-                        Some(latency_ms),
-                        format!("HTTPS open, write error: {}", e),
-                    );
+                match tokio::time::timeout(read_timeout, tls_stream.write_all(req.as_bytes())).await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        return (
+                            PortStatus::OpenNoPhp,
+                            Some(latency_ms),
+                            format!("HTTPS open, write error: {}", e),
+                        );
+                    }
+                    Err(_) => {
+                        return (
+                            PortStatus::OpenNoPhp,
+                            Some(latency_ms),
+                            "HTTPS open, write timeout".to_string(),
+                        );
+                    }
                 }
                 read_http_headers(&mut tls_stream, read_timeout).await
             }
@@ -664,5 +700,34 @@ mod tests {
 
         let raw = read_http_headers(&mut client, Duration::from_millis(500)).await;
         assert_eq!(raw.len(), 8192);
+    }
+
+    #[test]
+    fn test_format_host_header_brackets_ipv6() {
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(format_host_header(v6, None), "[2001:db8::1]");
+        assert_eq!(format_host_header(v4, None), "192.0.2.1");
+        assert_eq!(
+            format_host_header(v6, Some(" vhost.example.com ")),
+            "vhost.example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_http_headers_truncates_body_after_header_delimiter() {
+        let (mut client, mut server) = tokio::io::duplex(512);
+        tokio::spawn(async move {
+            let _ = server
+                .write_all(b"HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\nX-Powered-By: PHP/5.6.0\r\n")
+                .await;
+        });
+
+        let raw = read_http_headers(&mut client, Duration::from_millis(500)).await;
+        assert_eq!(raw, "HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\n");
+        assert_eq!(
+            parse_php_version_from_headers(&raw),
+            PhpAssessment::NoPhpHeader
+        );
     }
 }

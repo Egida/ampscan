@@ -7,7 +7,7 @@ pub mod user_repo;
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::sync::{Arc, Mutex, MutexGuard};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 /// Thread-safe handle to the encrypted SQLCipher database.
 pub type DbConn = Arc<Mutex<Connection>>;
@@ -28,6 +28,8 @@ pub(crate) fn lock_db(conn: &DbConn) -> Result<MutexGuard<'_, Connection>> {
 /// Open (or create) an encrypted database at the given path with the given key.
 /// Runs migrations to ensure schema is up to date.
 pub fn open_database(path: &str, key: &str) -> Result<DbConn> {
+    precreate_db_file_secure(path)?;
+
     let conn = Connection::open(path)
         .with_context(|| format!("Failed to open database file: {}", path))?;
 
@@ -53,6 +55,38 @@ pub fn open_database(path: &str, key: &str) -> Result<DbConn> {
     port_repo::seed_default_ports(&conn)?;
     restrict_db_permissions(path)?;
     Ok(conn)
+}
+
+#[cfg(unix)]
+fn precreate_db_file_secure(path: &str) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if path == ":memory:" {
+        return Ok(());
+    }
+    let p = std::path::Path::new(path);
+    if p.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create parent directory for '{}'", path))?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(p)
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("Failed to securely create DB file '{}'", path)),
+    }
+}
+
+#[cfg(not(unix))]
+fn precreate_db_file_secure(_path: &str) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -192,6 +226,16 @@ fn run_migrations(conn: &DbConn) -> Result<()> {
             "UPDATE ports SET probe_type = 'socks_meris', description = ?1 WHERE port = 5678 AND protocol = 'tcp' AND probe_type = 'tcp_connect'",
             rusqlite::params!["MikroTik Meris botnet - active SOCKS4/5 proxy on TCP/5678 indicates likely Meris infection (DDoS)"],
         )?;
+        c.execute(
+            "UPDATE ports SET description = ?1 WHERE port = 161 AND protocol = 'udp'",
+            rusqlite::params!["Simple Network Management Protocol - 'public' community exposes data and amplifies up to 6.3x"],
+        )?;
+        c.execute(
+            "UPDATE ports SET description = ?1 WHERE port = 137 AND protocol = 'udp'",
+            rusqlite::params![
+                "NetBIOS Name Service - exposure reveals network information and allows amplification"
+            ],
+        )?;
         c.execute("INSERT INTO schema_version (version) VALUES (2)", [])
             .context("Failed to record migration to version 2")?;
     }
@@ -203,18 +247,6 @@ fn run_migrations(conn: &DbConn) -> Result<()> {
             .context("Failed to record migration to version 3")?;
     }
 
-    // Step 5: Legacy data fixes (carried over from v1.2.x)
-    let _ = c.execute(
-        "UPDATE ports SET description = ?1 WHERE port = 161 AND protocol = 'udp'",
-        rusqlite::params!["Simple Network Management Protocol - 'public' community exposes data and amplifies up to 6.3x"],
-    );
-    let _ = c.execute(
-        "UPDATE ports SET description = ?1 WHERE port = 137 AND protocol = 'udp'",
-        rusqlite::params![
-            "NetBIOS Name Service - exposure reveals network information and allows amplification"
-        ],
-    );
-
     Ok(())
 }
 
@@ -222,36 +254,21 @@ fn run_migrations(conn: &DbConn) -> Result<()> {
 // Environment helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Get database path from env var or use default.
-pub fn get_db_path() -> String {
-    std::env::var("AMPSCAN_DB_PATH").unwrap_or_else(|_| "ampscan.db".to_string())
-}
-
 /// Get database encryption key from env var, then immediately remove it from the
 /// environment to reduce the window during which child processes or same-UID
 /// processes could read it via /proc/<pid>/environ or `env` inspection.
 ///
-/// # Security note
-/// The key is returned as a plain `String`. Callers are responsible for zeroizing
-/// it after use via `zeroize::Zeroize::zeroize(&mut key)`.
-/// The AMPSCAN_DB_KEY env var is still visible in /proc/<pid>/environ *before*
-/// this function runs (snapshot at process start), but removing it here prevents
-/// inheritance by child processes (e.g., shell expansions, PDF tools).
-pub fn get_db_key() -> Result<String> {
+/// Returns `Zeroizing<String>` so the heap buffer is automatically wiped on drop,
+/// including on early error returns (`?`).
+pub fn get_db_key() -> Result<Zeroizing<String>> {
     let key = std::env::var("AMPSCAN_DB_KEY").context(
         "AMPSCAN_DB_KEY environment variable not set.\n\
          Set it with: export AMPSCAN_DB_KEY='your-secret-key'\n\
          Use a strong, random key (e.g., 32+ characters).",
     )?;
-    // Remove from environment immediately after reading
+    // Remove from environment immediately after reading (called before multi-thread Tokio runtime startup)
     std::env::remove_var("AMPSCAN_DB_KEY");
-    Ok(key)
-}
-
-/// Zeroize a key string, overwriting its heap memory with zeros before drop.
-/// Call this after the key is no longer needed (e.g., after open_database returns).
-pub fn zeroize_key(key: &mut String) {
-    key.zeroize();
+    Ok(Zeroizing::new(key))
 }
 
 #[cfg(test)]
@@ -351,6 +368,37 @@ mod tests {
         assert!(user_repo::authenticate(&conn, "admin", "SuperSecret123!").is_ok());
         assert!(user_repo::authenticate(&conn, "admin", "wrong_pass").is_err());
         assert!(user_repo::delete_user(&conn, uid).is_err());
+
+        drop(conn);
+        cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn test_update_prefix_atomic_validation_and_missing_id() {
+        let path = temp_db_path("update_prefix");
+        let path_str = path.to_string_lossy().to_string();
+        let conn = open_database(&path_str, "update_test_key_123456").unwrap();
+
+        let id = prefix_repo::insert_prefix(&conn, "192.0.2.0/24", "Initial").unwrap();
+
+        // Updating prefix + too-long description must fail WITHOUT mutating prefix
+        let long_desc = "a".repeat(256);
+        assert!(
+            prefix_repo::update_prefix(&conn, id, Some("198.51.100.0/24"), Some(&long_desc))
+                .is_err()
+        );
+        let list = prefix_repo::list_prefixes(&conn).unwrap();
+        assert_eq!(list[0].prefix, "192.0.2.0/24");
+        assert_eq!(list[0].description, "Initial");
+
+        // Nonexistent ID must return error
+        assert!(prefix_repo::update_prefix(&conn, 99999, Some("198.51.100.0/24"), None).is_err());
+
+        // Valid update must mutate atomically
+        prefix_repo::update_prefix(&conn, id, Some("198.51.100.0/24"), Some("Updated")).unwrap();
+        let list = prefix_repo::list_prefixes(&conn).unwrap();
+        assert_eq!(list[0].prefix, "198.51.100.0/24");
+        assert_eq!(list[0].description, "Updated");
 
         drop(conn);
         cleanup_db_files(&path);

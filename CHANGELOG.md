@@ -5,6 +5,53 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.5] - 2026-12-16
+
+### Security
+- **Mandatory TUI User Authentication (`src/main.rs`, `src/cli/auth_helper.rs`)**:
+  - Added `open_and_auth_with_key()` and enforced Argon2id administrator authentication before launching `ampscan tui`, aligning TUI access control with CLI `--db-path` commands.
+- **Trusted Config Loading, Symlink-Safe PDF Write & DB File Pre-Creation (`src/report/config.rs`, `src/report/writer.rs`, `src/report/mod.rs`, `src/db/mod.rs`)**:
+  - Added `is_trusted_config_file()` verifying regular-file type, ownership (`uid == euid` or `root`), and non-group/world-writable permissions (`mode & 0o022 == 0`) before loading `config.toml`.
+  - Hardened `PdfWriter::save()` on Unix with `O_NOFOLLOW` and `0600` file permissions; enforced regular-file checks, `5 MiB` file cap, and `4096x4096` PNG dimension bounds for report logos.
+  - Added `precreate_db_file_secure()` (`0600`) prior to SQLCipher `Connection::open()` to eliminate creation-time umask TOCTOU windows.
+- **Single-Threaded Key Ingestion, `Zeroizing` Passwords & HTTP Write Timeouts (`src/main.rs`, `src/auth.rs`, `src/db/mod.rs`, `src/scanner/probes/http.rs`)**:
+  - Refactored `main()` and `cmd_scan()` to read and scrub `AMPSCAN_DB_KEY` before spawning the multi-threaded Tokio runtime, and updated `get_db_key()`, `prompt_password()`, and `prompt_new_password()` to return `zeroize::Zeroizing<String>`.
+  - Wrapped plaintext and TLS HTTP `write_all` probe requests in `tokio::time::timeout`.
+- **CI/CD Least-Privilege Permissions & Dependency Updates (`.github/workflows/`, `Cargo.lock`)**:
+  - Restricted top-level GitHub Actions permissions to `contents: read` (scoping `contents: write` solely to release jobs) and added `curl -sSfL` for `cross` download.
+  - Updated `serde`, `serde_core`, `serde_derive` (`1.0.230`), `pin-project-lite` (`0.2.19`), `tokio` (`1.54.2`), and `rustix` (`1.1.6`), eliminating all yanked/unsound warnings in `cargo audit` (`0` CVEs).
+
+### Fixed
+- **TUI Deadlock & Settings Hotkeys (`src/tui/events.rs`, `src/tui/mod.rs`, `src/scanner/mod.rs`)**:
+  - Prevented `Semaphore::new(0)` deadlock and zero-second timeouts by rejecting `0` inputs in TUI `Settings`, clamping parsed scan parameters via `parse_tui_scan_params()`, and enforcing `concurrency.max(1)` / non-zero timeout in `run_scan_with_channel()`.
+  - Fixed `Tab::Settings` event handling so global hotkeys (`f`, `s`, `q`) remain functional outside `'p'`/`'P'` and numeric fields.
+- **PDF Patched PHP Telemetry & JPEG Support (`src/report/mod.rs`, `Cargo.toml`)**:
+  - Updated `format_finding_description()` to preserve `(patched against ...)` PHP version telemetry in `Open/Protected IP Details`.
+  - Enabled `"jpeg"` feature in `printpdf` and `image` crates so JPEG company logos decode cleanly as documented in `config.toml`.
+- **SSDP Validator, IPv6 HTTP `Host:` Header & Header Boundary Truncation (`src/scanner/probes/validate.rs`, `src/scanner/probes/http.rs`)**:
+  - Required `HTTP/1.x 200` status line and SSDP header presence in `assess_udp_response("ssdp", ...)`, rejecting echoed `M-SEARCH` probes and IP/ICMP reflections.
+  - Added `format_host_header()` to wrap bare IPv6 addresses in `[...]` per RFC 9110 and truncated `read_http_headers()` at the first `\r\n\r\n` or `\n\n` delimiter.
+- **Database Safety, `ulimit` Reporting & Socket/Terminal Resilience (`src/cli/commands/init.rs`, `src/db/prefix_repo.rs`, `src/sys_limits.rs`, `src/scanner/probes/icmp.rs`, `src/scanner/probes/transport.rs`, `src/tui/mod.rs`)**:
+  - Required `--force` on `ampscan init` before overwriting an existing database and moved legacy port description updates into versioned migration 2.
+  - Made `prefix_repo::update_prefix()` validate all fields atomically before locking/writing and error on nonexistent IDs (`rows == 0`).
+  - Fixed unreachable hard-limit warning in `evaluate_fd_limits()`, suppressed scanner `eprintln!` when TUI is active, added RAII `TerminalGuard` in `run_tui()`, set `SOCK_RAW` ICMP sockets non-blocking with `EINTR`/`WouldBlock` handling, and added fragmented `read_up_to()` + `EMFILE`/`ENFILE` propagation for SOCKS4 fallback.
+
+### Performance
+- **Eliminated Quadratic $O(N \cdot M)$ Scans (`src/tui/app.rs`, `src/report/mod.rs`)**:
+  - Indexed TUI probe logs via `logs_by_ip` so `App::mark_hosts_alive()` updates only the target IP's entries in $O(P)$ instead of scanning all logs twice per ICMP host.
+  - Pre-grouped `render_ip_details_section()` results by IP via `BTreeMap` in a single $O(|R|)$ pass.
+- **Async Offloading, Shared TLS Connector & Single CIDR Expansion (`src/tui/mod.rs`, `src/tui/events.rs`, `src/scanner/probes/http.rs`, `src/scanner/mod.rs`)**:
+  - Offloaded TUI SQLite queries, PDF generation (`TuiEvent::PdfFinished`), and `crossterm::event::poll` to `tokio::task::spawn_blocking`, and invoked `try_raise_fd_limit_quiet()` when running from the TUI.
+  - Cached `TlsConnector` in `OnceLock` and removed redundant CIDR `Vec<IpAddr>` expansion in `scan_target_with_channel()`.
+
+### Changed
+- **Code Quality & Cleanup (`src/tui/app.rs`, `src/db/`, `src/scanner/result.rs`, `src/report/text.rs`)**:
+  - Removed unused `App::selected_prefix_index`, `App::selected_port_index`, `db::get_db_path`, `db::zeroize_key`, `port_repo::update_port`, `port_repo::delete_port`, `ScanReport::detected_ips`, and `truncate_str`.
+  - Introduced `TuiConfig`, unified `is_fd_exhaustion()` using `libc::ENFILE`/`libc::EMFILE`, and documented all 8 `unsafe` blocks with `// SAFETY:` invariants.
+
+### Tests
+- Expanded unit test suite from `67` to `79` passing tests covering zero-concurrency deadlock prevention, TUI Settings clamping/hotkeys, `O(P)` `mark_hosts_alive`, SSDP echo/reflection rejection, IPv6 `Host:` bracketing, HTTP header delimiter truncation, fragmented SOCKS4 reads, `init --force`, atomic `update_prefix`, `evaluate_fd_limits`, trusted config checks, and `0600`/`O_NOFOLLOW` PDF writes.
+
 ## [1.6.4] - 2026-12-07
 
 ### Fixed

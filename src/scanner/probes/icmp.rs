@@ -115,8 +115,10 @@ mod unix_impl {
         let id: u16 = rand::random();
 
         // Prefer SOCK_DGRAM (non-blocking async via Tokio, works both as root and unprivileged).
+        // SAFETY: `libc::socket` is a standard POSIX syscall with scalar domain/type/protocol arguments.
         let dgram_fd = unsafe { libc::socket(domain, libc::SOCK_DGRAM, proto) };
         if dgram_fd >= 0 {
+            // SAFETY: `dgram_fd` is a newly created, uniquely owned open file descriptor (`>= 0`).
             let std_sock = unsafe { std::net::UdpSocket::from_raw_fd(dgram_fd) };
             if std_sock.set_nonblocking(true).is_ok() {
                 if let Ok(sock) = tokio::net::UdpSocket::from_std(std_sock) {
@@ -173,12 +175,17 @@ mod unix_impl {
             libc::IPPROTO_ICMP
         };
 
+        // SAFETY: `libc::socket` is a standard POSIX syscall with scalar domain/type/protocol arguments.
         let raw_fd = unsafe { libc::socket(domain, libc::SOCK_RAW, proto) };
         if raw_fd < 0 {
             return false;
         }
-        // Wrap in UdpSocket purely for RAII close() on drop
+        // Wrap in UdpSocket purely for RAII close() on drop.
+        // SAFETY: `raw_fd` is a newly created, uniquely owned open file descriptor (`>= 0`).
         let std_sock = unsafe { std::net::UdpSocket::from_raw_fd(raw_fd) };
+        if std_sock.set_nonblocking(true).is_err() {
+            return false;
+        }
         if std_sock.connect(SocketAddr::new(ip, 0)).is_err() {
             return false;
         }
@@ -201,8 +208,15 @@ mod unix_impl {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: `pfd` points to valid stack memory of 1 `pollfd` entry and `raw_fd` remains open via `std_sock`.
             let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if rc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            if rc == 0 || (pfd.revents & libc::POLLIN) == 0 {
                 return false;
             }
             match std_sock.recv(&mut buf) {
@@ -211,7 +225,16 @@ mod unix_impl {
                         return true;
                     }
                 }
-                _ => return false,
+                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return false,
             }
         }
     }

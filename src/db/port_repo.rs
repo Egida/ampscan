@@ -97,39 +97,6 @@ pub fn toggle_port(conn: &DbConn, id: i64, enabled: bool) -> Result<()> {
     Ok(())
 }
 
-/// Update port name and/or description.
-pub fn update_port(
-    conn: &DbConn,
-    id: i64,
-    name: Option<&str>,
-    description: Option<&str>,
-) -> Result<()> {
-    let c = lock_db(conn)?;
-    if let Some(name) = name {
-        c.execute(
-            "UPDATE ports SET name = ?1, updated_at = datetime('now') WHERE id = ?2",
-            rusqlite::params![name, id],
-        )?;
-    }
-    if let Some(desc) = description {
-        c.execute(
-            "UPDATE ports SET description = ?1, updated_at = datetime('now') WHERE id = ?2",
-            rusqlite::params![desc, id],
-        )?;
-    }
-    Ok(())
-}
-
-/// Delete a port by id.
-pub fn delete_port(conn: &DbConn, id: i64) -> Result<()> {
-    let c = lock_db(conn)?;
-    let rows = c.execute("DELETE FROM ports WHERE id = ?1", rusqlite::params![id])?;
-    if rows == 0 {
-        anyhow::bail!("Port with id {} not found", id);
-    }
-    Ok(())
-}
-
 /// Seed the database with default amplification ports.
 pub fn seed_default_ports(conn: &DbConn) -> Result<()> {
     for p in super::default_ports::DEFAULT_PORTS {

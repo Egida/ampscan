@@ -1,6 +1,6 @@
 [package]
 name = "ampscan"
-version = "1.6.4"
+version = "1.6.5"
 edition = "2021"
 description = "DDoS Amplification Port Testing Tool with TUI"
 authors = ["Marcelo Gondim"]
@@ -27,8 +27,8 @@ argon2 = "0.5"
 ipnet = "2"
 
 # PDF report generation (low-level, built-in fonts, zero external deps)
-printpdf = { version = "0.12.5", default-features = false, features = ["png"] }
-image = { version = "0.25.5", default-features = false, features = ["png"] }
+printpdf = { version = "0.12.5", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25.5", default-features = false, features = ["png", "jpeg"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

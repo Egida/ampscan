@@ -10,6 +10,32 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
+/// Check whether an `io::Error` indicates process or system-wide file descriptor exhaustion (`EMFILE` / `ENFILE`).
+pub(crate) fn is_fd_exhaustion(e: &io::Error) -> bool {
+    e.raw_os_error()
+        .is_some_and(|code| code == libc::ENFILE || code == libc::EMFILE)
+}
+
+async fn read_up_to<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut [u8],
+    target: usize,
+    timeout: Duration,
+) -> usize {
+    let target = target.min(buf.len());
+    let mut total = 0;
+    let _ = tokio::time::timeout(timeout, async {
+        while total < target {
+            match stream.read(&mut buf[total..target]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => total += n,
+            }
+        }
+    })
+    .await;
+    total
+}
+
 /// Send a UDP probe using a connected socket with timeout and retries.
 pub async fn send_udp_probe(
     ip: IpAddr,
@@ -31,11 +57,7 @@ pub async fn send_udp_probe(
         let socket = match UdpSocket::bind(bind_addr).await {
             Ok(s) => s,
             Err(e) => {
-                let is_fd_exhaustion = e
-                    .raw_os_error()
-                    .map(|code| code == 23 || code == 24)
-                    .unwrap_or(false);
-                if is_fd_exhaustion {
+                if is_fd_exhaustion(&e) {
                     return Err(e);
                 }
                 last_err = Some(e);
@@ -49,11 +71,7 @@ pub async fn send_udp_probe(
         // 1. Filters out all incoming datagrams not from (ip, port) at kernel level.
         // 2. Delivers ICMP Port Unreachable / Refused errors as Err(ConnectionRefused) instead of raw packet data.
         if let Err(e) = socket.connect(dest).await {
-            let is_fd_exhaustion = e
-                .raw_os_error()
-                .map(|code| code == 23 || code == 24)
-                .unwrap_or(false);
-            if is_fd_exhaustion {
+            if is_fd_exhaustion(&e) {
                 return Err(e);
             }
             last_err = Some(e);
@@ -65,11 +83,7 @@ pub async fn send_udp_probe(
 
         let attempt_start = Instant::now();
         if let Err(e) = socket.send(payload).await {
-            let is_fd_exhaustion = e
-                .raw_os_error()
-                .map(|code| code == 23 || code == 24)
-                .unwrap_or(false);
-            if is_fd_exhaustion {
+            if is_fd_exhaustion(&e) {
                 return Err(e);
             }
             last_err = Some(e);
@@ -88,11 +102,7 @@ pub async fn send_udp_probe(
             }
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                let is_fd_exhaustion = e
-                    .raw_os_error()
-                    .map(|code| code == 23 || code == 24)
-                    .unwrap_or(false);
-                if is_fd_exhaustion {
+                if is_fd_exhaustion(&e) {
                     return Err(e);
                 }
                 last_err = Some(e);
@@ -110,11 +120,7 @@ pub async fn send_udp_probe(
     // ICMP Port Unreachable / Refused / Timeout on UDP indicate closed/filtered port (not scanner failure).
     // Only return Err for critical OS errors (e.g. FD exhaustion).
     if let Some(e) = last_err {
-        let is_fd_exhaustion = e
-            .raw_os_error()
-            .map(|code| code == 23 || code == 24)
-            .unwrap_or(false);
-        if is_fd_exhaustion {
+        if is_fd_exhaustion(&e) {
             Err(e)
         } else {
             Ok(None)
@@ -145,9 +151,7 @@ pub async fn send_udp_probe_any_src_port(
         let socket = match UdpSocket::bind(bind_addr).await {
             Ok(s) => s,
             Err(e) => {
-                if e.raw_os_error()
-                    .is_some_and(|code| code == 23 || code == 24)
-                {
+                if is_fd_exhaustion(&e) {
                     return Err(e);
                 }
                 last_err = Some(e);
@@ -157,9 +161,7 @@ pub async fn send_udp_probe_any_src_port(
 
         let attempt_start = Instant::now();
         if let Err(e) = socket.send_to(payload, dest).await {
-            if e.raw_os_error()
-                .is_some_and(|code| code == 23 || code == 24)
-            {
+            if is_fd_exhaustion(&e) {
                 return Err(e);
             }
             last_err = Some(e);
@@ -187,9 +189,7 @@ pub async fn send_udp_probe_any_src_port(
                     continue;
                 }
                 Ok(Err(e)) => {
-                    if e.raw_os_error()
-                        .is_some_and(|code| code == 23 || code == 24)
-                    {
+                    if is_fd_exhaustion(&e) {
                         return Err(e);
                     }
                     last_err = Some(e);
@@ -205,9 +205,7 @@ pub async fn send_udp_probe_any_src_port(
     }
 
     if let Some(e) = last_err {
-        if e.raw_os_error()
-            .is_some_and(|code| code == 23 || code == 24)
-        {
+        if is_fd_exhaustion(&e) {
             Err(e)
         } else {
             Ok(None)
@@ -261,11 +259,7 @@ pub fn is_valid_socks4_reply(buf: &[u8]) -> bool {
 }
 
 fn map_tcp_connect_err(e: io::Error) -> PortStatus {
-    let is_fd_exhaustion = e
-        .raw_os_error()
-        .map(|code| code == 23 || code == 24)
-        .unwrap_or(false);
-    if is_fd_exhaustion {
+    if is_fd_exhaustion(&e) {
         PortStatus::Error(format!("CRITICAL_FD_EXHAUSTION: {}", e))
     } else if e.kind() == io::ErrorKind::ConnectionRefused {
         PortStatus::Closed
@@ -305,27 +299,27 @@ pub async fn execute_socks_probe(
         .is_ok_and(|r| r.is_ok())
     {
         let mut buf = [0u8; 8];
-        if let Ok(Ok(n)) = tokio::time::timeout(io_timeout, stream.read(&mut buf)).await {
-            if let Some((status, desc)) = classify_socks5_reply(&buf[..n], treat_auth_as_open) {
-                return (
-                    status,
-                    Some(start.elapsed().as_millis() as u64),
-                    Some(desc.to_string()),
-                );
-            }
+        let n = read_up_to(&mut stream, &mut buf, 2, io_timeout).await;
+        if let Some((status, desc)) = classify_socks5_reply(&buf[..n], treat_auth_as_open) {
+            return (
+                status,
+                Some(start.elapsed().as_millis() as u64),
+                Some(desc.to_string()),
+            );
         }
     }
     drop(stream);
 
     // Step 2: SOCKS4 fallback on a fresh TCP connection (RouterOS v6 / Meris speaks SOCKS4 only)
-    if let Ok(Ok(mut stream4)) = tokio::time::timeout(io_timeout, TcpStream::connect(dest)).await {
-        let socks4_req = [0x04u8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        if tokio::time::timeout(io_timeout, stream4.write_all(&socks4_req))
-            .await
-            .is_ok_and(|r| r.is_ok())
-        {
-            let mut buf = [0u8; 16];
-            if let Ok(Ok(n)) = tokio::time::timeout(io_timeout, stream4.read(&mut buf)).await {
+    match tokio::time::timeout(io_timeout, TcpStream::connect(dest)).await {
+        Ok(Ok(mut stream4)) => {
+            let socks4_req = [0x04u8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+            if tokio::time::timeout(io_timeout, stream4.write_all(&socks4_req))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                let mut buf = [0u8; 16];
+                let n = read_up_to(&mut stream4, &mut buf, 8, io_timeout).await;
                 if is_valid_socks4_reply(&buf[..n]) {
                     let desc = if treat_auth_as_open {
                         "SOCKS4 daemon confirmed (Meris botnet IoC)"
@@ -342,6 +336,14 @@ pub async fn execute_socks_probe(
                 }
             }
         }
+        Ok(Err(e)) if is_fd_exhaustion(&e) => {
+            return (
+                PortStatus::Error(format!("CRITICAL_FD_EXHAUSTION: {}", e)),
+                None,
+                None,
+            );
+        }
+        _ => {}
     }
 
     // TCP port accepted connection, but did not speak SOCKS4/5
@@ -387,5 +389,22 @@ mod tests {
         assert!(is_valid_socks4_reply(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]));
         assert!(!is_valid_socks4_reply(&[0x00, 0x5A, 0])); // truncated
         assert!(!is_valid_socks4_reply(b"HTTP/1.1")); // non-SOCKS
+    }
+
+    #[tokio::test]
+    async fn test_read_up_to_handles_fragmented_socks4_reply() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            let _ = server.write_all(&[0x00, 0x5A]).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = server
+                .write_all(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+                .await;
+        });
+
+        let mut buf = [0u8; 16];
+        let n = read_up_to(&mut client, &mut buf, 8, Duration::from_millis(500)).await;
+        assert_eq!(n, 8);
+        assert!(is_valid_socks4_reply(&buf[..n]));
     }
 }

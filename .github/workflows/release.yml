@@ -7,12 +7,14 @@ on:
   workflow_dispatch: # Permite disparar o build manualmente pela aba Actions no GitHub
 
 permissions:
-  contents: write # Permissão necessária para publicar na aba de Releases
+  contents: read
 
 jobs:
   build-and-release:
     name: Build and Release for ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
+    permissions:
+      contents: write # Permissão necessária para publicar na aba de Releases
     strategy:
       matrix:
         job:
@@ -46,7 +48,7 @@ jobs:
         if: matrix.job.use_cross
         run: |
           mkdir -p ~/.cargo/bin
-          curl -L https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz | tar xz -C ~/.cargo/bin
+          curl -sSfL https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz | tar xz -C ~/.cargo/bin
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
       - name: Install Rust toolchain
@@ -81,6 +83,8 @@ jobs:
   build-freebsd:
     name: Build and Release for x86_64-unknown-freebsd
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # Permissão necessária para publicar na aba de Releases
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

@@ -5,8 +5,9 @@ use crate::db::{self, user_repo, DbConn};
 use anyhow::Result;
 use std::io::{self, Write};
 
-/// Open the database and authenticate the user.
-pub fn open_and_auth(cli: &Cli) -> Result<DbConn> {
+/// Open the database and authenticate the user, returning both the DB handle and
+/// the zeroizing encryption key.
+pub fn open_and_auth_with_key(cli: &Cli) -> Result<(DbConn, zeroize::Zeroizing<String>)> {
     let db_path = match &cli.db_path {
         Some(p) => p.as_str(),
         None => anyhow::bail!("O parâmetro --db-path é obrigatório."),
@@ -20,11 +21,8 @@ pub fn open_and_auth(cli: &Cli) -> Result<DbConn> {
         );
     }
 
-    let mut key = db::get_db_key()?;
+    let key = db::get_db_key()?;
     let db = db::open_database(db_path, &key)?;
-    // Zeroize our copy of the key from the heap immediately after the connection is open.
-    // SQLCipher has already copied it into its internal cipher state.
-    db::zeroize_key(&mut key);
 
     // Check if initialized
     if !user_repo::has_users(&db)? {
@@ -46,7 +44,12 @@ pub fn open_and_auth(cli: &Cli) -> Result<DbConn> {
     let password = auth::prompt_password()?;
     user_repo::authenticate(&db, &username, &password)?;
 
-    Ok(db)
+    Ok((db, key))
+}
+
+/// Open the database and authenticate the user.
+pub fn open_and_auth(cli: &Cli) -> Result<DbConn> {
+    open_and_auth_with_key(cli).map(|(db, _)| db)
 }
 
 /// Prompt for a username interactively.

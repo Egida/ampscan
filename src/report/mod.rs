@@ -14,9 +14,11 @@ use crate::scanner::result::{PortStatus, ScanReport};
 use anyhow::Result;
 use printpdf::{Mm, Op, RawImage, XObjectTransform};
 use procedures::get_manual_command;
-use std::fs::File;
 use text::{wrap_command, wrap_text};
 use writer::*;
+
+const MAX_LOGO_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_LOGO_DIM: u32 = 4096;
 
 /// Generate a PDF report from scan results.
 pub fn generate_pdf(
@@ -32,22 +34,44 @@ pub fn generate_pdf(
     let mut logo_rendered = false;
     if let Some(ref company) = config.company {
         if let Some(ref logo_path) = company.logo_path {
-            if std::path::Path::new(logo_path).exists() {
+            let trimmed_logo = logo_path.trim();
+            if !trimmed_logo.is_empty() {
                 let load_res = (|| -> Result<RawImage> {
-                    let file = File::open(logo_path)?;
-                    let reader = std::io::BufReader::new(file);
-                    let img_reader = ::image::ImageReader::new(reader).with_guessed_format()?;
+                    let meta = std::fs::symlink_metadata(trimmed_logo)?;
+                    if !meta.file_type().is_file() {
+                        anyhow::bail!("Logo path must be a regular file (not a symlink or FIFO)");
+                    }
+                    if meta.len() > MAX_LOGO_BYTES {
+                        anyhow::bail!(
+                            "Logo file exceeds {} bytes limit ({} bytes)",
+                            MAX_LOGO_BYTES,
+                            meta.len()
+                        );
+                    }
+
+                    let bytes = std::fs::read(trimmed_logo)?;
+                    let img_reader = ::image::ImageReader::new(std::io::Cursor::new(&bytes))
+                        .with_guessed_format()?;
                     let format = img_reader
                         .format()
                         .ok_or_else(|| anyhow::anyhow!("Undetected image format"))?;
 
                     match format {
                         ::image::ImageFormat::Png => {
-                            let dynamic_img = ::image::open(logo_path)?;
+                            let dynamic_img = img_reader.decode()?;
                             let (width, height) =
                                 <::image::DynamicImage as ::image::GenericImageView>::dimensions(
                                     &dynamic_img,
                                 );
+                            if width > MAX_LOGO_DIM || height > MAX_LOGO_DIM {
+                                anyhow::bail!(
+                                    "Logo image dimensions ({}x{}) exceed {}x{} limit",
+                                    width,
+                                    height,
+                                    MAX_LOGO_DIM,
+                                    MAX_LOGO_DIM
+                                );
+                            }
                             let mut white_bg = ::image::ImageBuffer::from_pixel(
                                 width,
                                 height,
@@ -64,13 +88,12 @@ pub fn generate_pdf(
 
                             let mut buffer = std::io::Cursor::new(Vec::new());
                             rgb_img.write_to(&mut buffer, ::image::ImageFormat::Png)?;
-                            let bytes = buffer.into_inner();
+                            let png_bytes = buffer.into_inner();
                             let mut warnings = Vec::new();
-                            RawImage::decode_from_bytes(&bytes, &mut warnings)
+                            RawImage::decode_from_bytes(&png_bytes, &mut warnings)
                                 .map_err(|e| anyhow::anyhow!("PNG error: {:?}", e))
                         }
                         ::image::ImageFormat::Jpeg => {
-                            let bytes = std::fs::read(logo_path)?;
                             let mut warnings = Vec::new();
                             RawImage::decode_from_bytes(&bytes, &mut warnings)
                                 .map_err(|e| anyhow::anyhow!("JPEG error: {:?}", e))
@@ -559,7 +582,8 @@ fn format_finding_description(
     let upper = result.service_name.trim().to_uppercase();
     if include_telemetry
         && matches!(upper.as_str(), "HTTP" | "HTTPS")
-        && result.description.contains("Not Vulnerable")
+        && (result.description.contains("(patched against")
+            || result.description.contains("Not Vulnerable"))
     {
         return result.description.clone();
     }
@@ -631,6 +655,14 @@ fn render_ip_details_section(
     w.hline();
 
     let is_protected = *status_filter == PortStatus::OpenProtected;
+    let mut by_ip: std::collections::BTreeMap<
+        std::net::IpAddr,
+        Vec<&crate::scanner::result::ProbeResult>,
+    > = std::collections::BTreeMap::new();
+    for r in results.iter().filter(|r| r.status == *status_filter) {
+        by_ip.entry(r.ip).or_default().push(r);
+    }
+
     for target_ip in ips {
         w.ensure_space(SUBHEADING_LH + BODY_LH * 3.0);
         w.skip(4.0);
@@ -641,9 +673,9 @@ fn render_ip_details_section(
             true,
         );
 
-        let ip_results = results
-            .iter()
-            .filter(|r| r.ip == *target_ip && r.status == *status_filter);
+        let Some(ip_results) = by_ip.get(target_ip) else {
+            continue;
+        };
 
         for r in ip_results {
             let prefix = format!(
@@ -958,7 +990,8 @@ mod tests {
             port: 443,
             protocol: "tcp".to_string(),
             service_name: "HTTPS".to_string(),
-            description: "PHP/8.5.13 detected (Fixed in >= 8.5.13) - Not Vulnerable to CVE-2026-109618 / CVE-2026-109619 / CVE-2026-126714".to_string(),
+            description: "PHP 8.5.13 (patched against CVE-2026-109618/19, CVE-2026-126714)"
+                .to_string(),
             status: PortStatus::OpenProtected,
             response_time_ms: Some(12),
             timestamp: Utc::now(),
@@ -967,7 +1000,9 @@ mod tests {
             format_finding_description(&php_ok, true, false),
             "Hypertext Transfer Protocol Secure (Open/Protected service)"
         );
-        assert!(format_finding_description(&php_ok, true, true).contains("Not Vulnerable"));
+        let php_ip_line = format_finding_description(&php_ok, true, true);
+        assert!(php_ip_line.contains("PHP 8.5.13"));
+        assert!(php_ip_line.contains("patched against"));
     }
 
     #[test]

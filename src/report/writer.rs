@@ -138,12 +138,64 @@ impl PdfWriter {
         self.skip(5.0);
     }
 
-    /// Save the document to a file.
+    /// Save the document to a file securely (`O_NOFOLLOW` + `0600` on Unix).
     pub fn save(self, path: &str) -> Result<()> {
         let mut warnings = Vec::new();
         let bytes = self.doc.save(&PdfSaveOptions::default(), &mut warnings);
-        std::fs::write(path, bytes)
-            .with_context(|| format!("Failed to create PDF file: {}", path))?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| format!("Failed to create PDF file: {}", path))?;
+            file.write_all(&bytes)
+                .with_context(|| format!("Failed to write PDF file: {}", path))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("Failed to set 0600 permissions on PDF file: {}", path))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, bytes)
+                .with_context(|| format!("Failed to create PDF file: {}", path))?;
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pdf_writer_save_sets_0600_and_rejects_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("ampscan_pdf_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let out = dir.join("report.pdf");
+        let writer = PdfWriter::new().unwrap();
+        writer.save(out.to_str().unwrap()).unwrap();
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let link = dir.join("evil_link.pdf");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep-me").unwrap();
+        symlink(&victim, &link).unwrap();
+
+        let writer2 = PdfWriter::new().unwrap();
+        assert!(writer2.save(link.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep-me");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

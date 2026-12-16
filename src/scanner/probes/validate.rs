@@ -7,7 +7,7 @@
 use super::payloads::{
     build_dns_payload_with_txid, build_sip_payload, build_snmp_payload, build_tftp_payload,
 };
-use super::transport::{send_udp_probe, send_udp_probe_any_src_port};
+use super::transport::{is_fd_exhaustion, send_udp_probe, send_udp_probe_any_src_port};
 use crate::scanner::result::PortStatus;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -40,11 +40,7 @@ fn is_ip_reflection_header(resp: &[u8]) -> bool {
 }
 
 fn map_udp_error(e: std::io::Error) -> (PortStatus, Option<u64>) {
-    let is_fd_exhaustion = e
-        .raw_os_error()
-        .map(|code| code == 23 || code == 24)
-        .unwrap_or(false);
-    if is_fd_exhaustion {
+    if is_fd_exhaustion(&e) {
         (
             PortStatus::Error(format!("CRITICAL_FD_EXHAUSTION: {}", e)),
             None,
@@ -162,20 +158,7 @@ pub async fn execute_dns_probe(
             }
         }
         Ok(None) => (PortStatus::Inconclusive, None),
-        Err(e) => {
-            let is_fd_exhaustion = e
-                .raw_os_error()
-                .map(|code| code == 23 || code == 24)
-                .unwrap_or(false);
-            if is_fd_exhaustion {
-                (
-                    PortStatus::Error(format!("CRITICAL_FD_EXHAUSTION: {}", e)),
-                    None,
-                )
-            } else {
-                (PortStatus::Error(e.to_string()), None)
-            }
-        }
+        Err(e) => map_udp_error(e),
     }
 }
 
@@ -589,11 +572,16 @@ pub fn assess_udp_response(probe_type: &str, req_len: usize, resp: &[u8]) -> Por
             }
         }
         "ssdp" => {
-            let resp_str = String::from_utf8_lossy(resp);
-            if resp_str.contains("HTTP/1.1")
-                || resp_str.contains("ST:")
-                || resp_str.contains("LOCATION:")
-            {
+            let resp_lower = String::from_utf8_lossy(resp).to_ascii_lowercase();
+            let first_line = resp_lower.lines().next().unwrap_or("");
+            let is_ok_status =
+                first_line.starts_with("http/1.1 200") || first_line.starts_with("http/1.0 200");
+            let has_ssdp_hdr = resp_lower.contains("\nst:")
+                || resp_lower.contains("\nusn:")
+                || resp_lower.contains("\nlocation:")
+                || resp_lower.contains("\next:")
+                || resp_lower.contains("\nserver:");
+            if is_ok_status && has_ssdp_hdr {
                 PortStatus::Open
             } else {
                 PortStatus::Inconclusive
@@ -1045,5 +1033,28 @@ mod tests {
             assess_udp_response("db2", 20, b"RANDOM_GARBAGE_DATA_LONG"),
             PortStatus::Inconclusive
         );
+    }
+
+    #[test]
+    fn test_ssdp_rejects_echo_and_ip_reflection_accepts_200_ok() {
+        // Echoed M-SEARCH probe must not trigger Open
+        let echoed =
+            b"M-SEARCH * HTTP/1.1\r\nHost:239.255.255.250:1900\r\nST:upnp:rootdevice\r\n\r\n";
+        assert_eq!(
+            assess_udp_response("ssdp", echoed.len(), echoed),
+            PortStatus::Inconclusive
+        );
+
+        // IPv4 ICMP reflection wrapping HTTP/1.1 200 must be rejected
+        let mut ip_reflected = vec![0x45u8; 20];
+        ip_reflected.extend_from_slice(b"HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\n\r\n");
+        assert_eq!(
+            assess_udp_response("ssdp", 90, &ip_reflected),
+            PortStatus::Inconclusive
+        );
+
+        // Genuine SSDP HTTP/1.1 200 OK response with LOCATION/ST headers
+        let ok = b"HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: http://192.0.2.1:49152/desc.xml\r\nST: upnp:rootdevice\r\nUSN: uuid:123::upnp:rootdevice\r\n\r\n";
+        assert_eq!(assess_udp_response("ssdp", 90, ok), PortStatus::Open);
     }
 }

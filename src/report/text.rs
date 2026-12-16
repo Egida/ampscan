@@ -187,30 +187,6 @@ pub fn wrap_command(cmd: &str, max_chars: usize) -> Vec<String> {
     result
 }
 
-/// Truncate a string for display, counting Unicode scalar values (not bytes).
-/// Only used in tests; kept here close to wrap_text for documentation purposes.
-#[cfg(test)]
-fn truncate_str(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let truncated: String = s.chars().take(max.saturating_sub(3)).collect();
-        format!("{}...", truncated)
-    }
-}
-
-#[cfg(test)]
-mod truncate_tests {
-    use super::truncate_str;
-
-    #[test]
-    fn test_truncate_str() {
-        assert_eq!(truncate_str("hello world", 8), "hello...");
-        assert_eq!(truncate_str("hello", 10), "hello");
-        assert_eq!(truncate_str("", 5), "");
-    }
-}
-
 #[cfg(test)]
 mod wrap_command_tests {
     use super::wrap_command;
